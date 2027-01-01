@@ -1,0 +1,14 @@
+/runs/
+__pycache__/
+/public/
+/eval/results/
+/eval/benchmarks/
+.env
+.env.*
+.venv/
+*.pt
+*.safetensors
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz

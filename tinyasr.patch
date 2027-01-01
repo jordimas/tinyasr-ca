@@ -1,0 +1,407 @@
+--- a/train/support/export_tzf.py
++++ b/train/support/export_tzf.py
+@@ -6,6 +6,7 @@
+ n_tensors x (u16 name_len, name, u8 ndim, ndim x u32 dims, pad to 4, f32 data), then the token table:
+ u32 n_tokens, n_tokens x (u16 len, utf-8 piece). Config values that are lists are stored as name.0, name.1, ...
+ """
++import os
+ import struct
+ import sys
+ 
+--- a/train/zipformer_v9a/train.py
++++ b/train/zipformer_v9a/train.py
+@@ -54,6 +54,10 @@
+ 
+ 
+ import argparse
++from itertools import count
++import subprocess
++import time
++import os
+ import sys
+ import collections
+ import copy
+@@ -118,7 +122,8 @@
+     # returns the number of batches we would have used so far if we had used the reference
+     # duration.  This is for purposes of set_batch_count().
+     return (
+-        params.batch_idx_train
++        float(os.getenv("V5_ENCODER_OFFSET", "0"))
++        + params.batch_idx_train
+         * (params.max_duration * params.world_size)
+         / params.ref_duration
+     )
+@@ -1010,7 +1015,19 @@
+         texts = [re.sub(r"\s*(\u2026|\.\.\.)\s*$", "", t) for t in texts]
+     from v5tok import LANGS
+     langs = [c.supervisions[0].language for c in batch["supervisions"]["cut"]]
+-    y = k2.RaggedTensor([sp.encode(t, l) for t, l in zip(texts, langs)])
++    labels = [sp.encode(t, l) for t, l in zip(texts, langs)]
++    y = k2.RaggedTensor(labels)
++    if os.getenv("TINYASR_PASS_SECONDS"):
++        # Preserve short, densely transcribed clips. The encoder subsamples by four.
++        minimum = [4 * (len(tokens) + 2) + 7 for tokens in labels]
++        if any(n < m for n, m in zip(supervisions["num_frames"].tolist(), minimum)):
++            needed = feature_lens.new_tensor(minimum)
++            extra = max(0, max(minimum) - feature.size(1))
++            feature = torch.nn.functional.pad(feature, (0, 0, 0, extra), value=-23.0)
++            for i, length in enumerate(feature_lens.tolist()):
++                if length < minimum[i]:
++                    feature[i, length:minimum[i]] = -23.0
++            feature_lens = torch.maximum(feature_lens, needed)
+     m_ = model.module if isinstance(model, DDP) else model
+     lid = torch.tensor([LANGS.index(l) for l in langs], device=device)
+     m_._v5_lang, m_._v5_mask = lid, m_.v5_mask_table[lid]
+@@ -1169,7 +1186,8 @@
+     tb_writer: Optional[SummaryWriter] = None,
+     world_size: int = 1,
+     rank: int = 0,
+-) -> None:
++    report_group=None,
++):
+     """Train the model for one epoch.
+ 
+     The training loss from the mean of all frames is saved in
+@@ -1207,6 +1225,24 @@
+ 
+     tot_loss = MetricsTracker()
+ 
++    epoch_totals = MetricsTracker()
++    midpoint = int(os.environ.get("TINYASR_HALF_CLIPS", "0"))
++    epoch_start = time.monotonic()
++    evaluation_time = 0.0
++
++    def snapshot(epoch, totals, validation):
++        return {
++            "epoch": epoch,
++            "step": params.batch_idx_train,
++            "train_loss": totals["loss"] / totals["frames"],
++            "dev_loss": validation["loss"] / validation["frames"],
++            "lr": max(group["lr"] for group in optimizer.param_groups),
++            "clips": int(totals["clips"]),
++            "audio_seconds": totals["seconds"],
++            "seconds": time.monotonic() - epoch_start - evaluation_time,
++        }
++
++    full_pass = float(os.environ.get("TINYASR_PASS_SECONDS", "0"))
+     saved_bad_model = False
+ 
+     def save_bad_model(suffix: str = ""):
+@@ -1225,12 +1261,45 @@
+     if params.v9_manual_gc:  # v9: no GC at random times per rank (the others wait at the allreduce)
+         import gc
+         gc.collect(); gc.freeze(); gc.disable()
+-    for batch_idx, batch in enumerate(train_dl):
++    offset = 0
++    if full_pass and params.start_batch and params.cur_epoch == params.start_epoch:
++        # DataLoader prefetch advances sampler diagnostics beyond the last
++        # optimizer step. Replay the deterministic sampler without loading audio.
++        offset = int(os.environ["TINYASR_EPOCH_OFFSET"])
++        sampler = iter(train_dl.sampler)
++        for i in range(offset):
++            cuts = next(sampler)
++            epoch_totals["clips"] += len(cuts)
++            epoch_totals["seconds"] += sum(c.duration for c in cuts)
++        sampler._just_restored_state = True
++        logging.info(f"Replayed {offset} batches, {epoch_totals['clips']} clips, "
++                     f"{epoch_totals['seconds']/3600:.3f} h")
++        epoch_start = time.monotonic() - float(os.getenv("TINYASR_PREVIOUS_SECONDS", "0"))
++        if epoch_totals["clips"] >= midpoint:
++            midpoint = 0
++        params._lang_h = {}
++
++    def microbatches(batch):
++        # Bound quadratic attention memory without shortening recordings.
++        n, frames, _ = batch["inputs"].shape
++        if not full_pass or n == 1 or n * frames ** 2 <= (14000 if params.use_fp16 else 10000) ** 2:
++            yield batch
++            return
++        logging.info(f"Splitting padded batch with {n} cuts and {frames} frames")
++        for i in range(n):
++            supervision = {k: v[i:i+1] for k, v in batch["supervisions"].items()}
++            supervision["sequence_idx"] = torch.zeros_like(supervision["sequence_idx"])
++            length = int(supervision["num_frames"][0])
++            yield {"inputs": batch["inputs"][i:i+1, :length], "supervisions": supervision}
++
++    for batch_idx, batch in enumerate(train_dl, start=offset):
+         if params.v9_manual_gc and batch_idx % params.v9_manual_gc == 0:
+             gc.collect(2 if batch_idx % (10 * params.v9_manual_gc) == 0 else 1)  # full pass every 10 N
+-        if params.v5_max_steps and params.batch_idx_train >= params.v5_max_steps:
++        if not full_pass and os.getenv("TINYASR_STATUS") and batch_idx >= params.v5_steps_per_epoch:
+             break
+-        if params.v5_mix and batch_idx % params.v5_steps_per_epoch == 0:
++        if not full_pass and params.v5_max_steps and params.batch_idx_train >= params.v5_max_steps:
++            break
++        if not full_pass and params.v5_mix and batch_idx % params.v5_steps_per_epoch == 0:
+             scheduler.step_epoch(params.batch_idx_train / params.v5_steps_per_epoch)  # virtual epochs
+         if batch_idx % 10 == 0:
+             set_batch_count(model, get_adjusted_batch_count(params))
+@@ -1246,32 +1315,52 @@
+             if batch_idx % 50 == 0 and rank == 0:
+                 tot = sum(params._lang_h.values()) or 1.0
+                 logging.info("lang_mix " + " ".join(f"{k}={100 * v / tot:.1f}%" for k, v in sorted(params._lang_h.items()))
+-                             + f" over {tot:.1f} h (rank 0, last 50 batches), lr {optimizer.param_groups[0]['lr']:.2e}")
++                             + f" over {tot:.6f} h (rank 0, last 50 batches), lr {optimizer.param_groups[0]['lr']:.2e}")
+                 params._lang_h = {}
+ 
+         try:
+-            with torch_autocast(enabled=params.use_autocast, dtype=params.dtype):
+-                loss, loss_info = compute_loss(
+-                    params=params,
+-                    model=model,
+-                    sp=sp,
+-                    batch=batch,
+-                    is_training=True,
+-                    spec_augment=spec_augment,
+-                )
++            from contextlib import nullcontext
++            loss_info = MetricsTracker()
++            for part in microbatches(batch):
++                offload = full_pass and part["inputs"].size(1) > (11500 if params.use_fp16 else 9000)
++                context = __import__("activation_store").bounded_offload() if offload else nullcontext()
++                with context, torch_autocast(enabled=params.use_autocast, dtype=params.dtype):
++                    loss, info = compute_loss(
++                        params=params, model=model, sp=sp, batch=part,
++                        is_training=True, spec_augment=spec_augment,
++                    )
++                # compute_loss uses sum reduction. Accumulate before stepping.
++                scaler.scale(loss).backward()
++                loss_info = loss_info + info
++            epoch_totals = epoch_totals + loss_info
++            epoch_totals["clips"] += batch_size
++            epoch_totals["seconds"] += sum(c.duration for c in batch["supervisions"].get("cut", []))
+             # summary stats
+             tot_loss = (tot_loss * (1 - 1 / params.reset_interval)) + loss_info
+ 
+-            # NOTE: We use reduction==sum and loss is computed over utterances
+-            # in the batch and there is no normalization to it so far.
+-            scaler.scale(loss).backward()
+             scheduler.step_batch(params.batch_idx_train)
+             if params.v5_cooldown:  # v5.2: linear cooldown on top of Eden (which resets the LR every batch)
+                 c0, cn, lr_end = params.v5_cooldown.split(",")
+-                p = min(1.0, max(0.0, (params.batch_idx_train - int(c0)) / int(cn)))
++                if os.getenv("TINYASR_EARLY_STOP"):
++                    p = 0.0  # Eden keeps scheduling the learning rate until evaluation stops the run.
++                elif full_pass:
++                    # Express cooldown in nominal batches of remaining audio.
++                    remaining = full_pass * (params.num_epochs - params.cur_epoch + 1)
++                    remaining -= epoch_totals["seconds"] * world_size
++                    p = max(0.0, min(1.0, 1 - remaining / (int(cn) * params.max_duration * world_size)))
++                else:
++                    p = min(1.0, max(0.0, (params.batch_idx_train - int(c0)) / int(cn)))
+                 for g in optimizer.param_groups:
+                     g["lr"] = g["lr"] * params.v5_lr_scale * (1 - p) + float(lr_end) * p
+ 
++            if params.batch_idx_train <= int(os.environ.get("V5_FREEZE_STEPS", "0")):
++                for group in optimizer.param_groups:
++                    if group.get("pretrained_encoder"):
++                        group["lr"] = 0.0
++            if os.getenv("V5_ENCODER_SCALE"):
++                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"), error_if_nonfinite=True)
++                if batch_idx % 100 == 0:
++                    logging.info(f"Gradient norm {norm.item():.3g}, optimizer rates {[g['lr'] for g in optimizer.param_groups]}")
+             scaler.step(optimizer)
+             scaler.update()
+             optimizer.zero_grad()
+@@ -1346,7 +1435,8 @@
+                 scaler.update(cur_grad_scale * 2.0)
+ 
+         if batch_idx % params.log_interval == 0:
+-            cur_lr = max(scheduler.get_last_lr())
++            # Eden reports the rate before fine-tuning scale and cooldown.
++            cur_lr = max(group["lr"] for group in optimizer.param_groups)
+             cur_grad_scale = scaler._scale.item() if params.use_autocast else 1.0
+ 
+             logging.info(
+@@ -1371,7 +1461,16 @@
+                         "train/grad_scale", cur_grad_scale, params.batch_idx_train
+                     )
+ 
+-        if batch_idx % params.valid_interval == 0 and not params.print_diagnostics:
++        at_end = not full_pass and os.getenv("TINYASR_STATUS") and batch_idx + 1 == params.v5_steps_per_epoch
++        halfway = False
++        if midpoint:
++            seen = int(epoch_totals["clips"])
++            if world_size > 1:
++                aggregate = torch.tensor(seen, device=loss.device)
++                torch.distributed.all_reduce(aggregate)
++                seen = aggregate.item()
++            halfway = seen >= midpoint
++        if (halfway or at_end or batch_idx % params.valid_interval == 0) and not params.print_diagnostics:
+             logging.info("Computing validation loss")
+             valid_info = compute_validation_loss(
+                 params=params,
+@@ -1390,11 +1489,42 @@
+                     tb_writer, "train/valid_", params.batch_idx_train
+                 )
+ 
++        if halfway:
++            import json
++            midpoint = 0
++            totals = epoch_totals
++            if world_size > 1:
++                totals = copy.deepcopy(epoch_totals)
++                totals.reduce(loss.device)
++            half = params.cur_epoch - 0.5
++            metrics = snapshot(half, totals, valid_info)
++            paused = time.monotonic()
++            if rank == 0:
++                save_checkpoint_impl(
++                    filename=params.exp_dir / f"epoch-{half}.pt", model=model,
++                    model_avg=model_avg, params=params, optimizer=optimizer,
++                    scheduler=scheduler, sampler=train_dl.sampler, scaler=scaler, rank=rank,
++                )
++                subprocess.run([sys.executable, os.environ["TINYASR_STATUS"],
++                                str(params.exp_dir.parent), json.dumps(metrics)], check=True)
++            if world_size > 1:
++                torch.distributed.barrier(group=report_group)
++            evaluation_time += time.monotonic() - paused
++
+     loss_value = tot_loss["loss"] / tot_loss["frames"]
+     params.train_loss = loss_value
+     if params.train_loss < params.best_train_loss:
+         params.best_train_epoch = params.cur_epoch
+         params.best_train_loss = params.train_loss
++
++    if os.getenv("TINYASR_STATUS"):
++        if full_pass:
++            valid_info = compute_validation_loss(params, model, sp, valid_dl, world_size)
++            model.train()
++            logging.info(f"Epoch {params.cur_epoch}, final validation: {valid_info}")
++        if world_size > 1:
++            epoch_totals.reduce(loss.device)
++        return snapshot(params.cur_epoch, epoch_totals, valid_info)
+ 
+ 
+ def run(rank, world_size, args):
+@@ -1411,6 +1541,10 @@
+     """
+     params = get_params()
+     params.update(vars(args))
++    status = os.getenv("TINYASR_STATUS")
++    if status:
++        params.num_epochs = int(os.environ["TINYASR_EPOCHS"])
++        params.v5_steps_per_epoch = params.v5_max_steps // params.num_epochs
+ 
+     fix_random_seed(params.seed)
+     if world_size > 1:
+@@ -1583,12 +1717,18 @@
+         else:
+             model = DDP(model, device_ids=[rank], find_unused_parameters=True)
+ 
++    if os.getenv("V5_ENCODER_SCALE"):
++        model.encoder.lr_scale = model.encoder_embed.lr_scale = float(os.environ["V5_ENCODER_SCALE"])
+     optimizer = ScaledAdam(
+         get_parameter_groups_with_lrs(model, lr=params.base_lr, include_names=True),
+         lr=params.base_lr,  # should have no effect
+         clipping_scale=2.0,
+     )
+ 
++    if os.getenv("V5_ENCODER_SCALE"):
++        for group in optimizer.param_groups:
++            group["pretrained_encoder"] = group["lr"] < params.base_lr
++        assert {g["pretrained_encoder"] for g in optimizer.param_groups} == {True, False}
+     scheduler = Eden(optimizer, params.lr_batches, params.lr_epochs, warmup_start=0.1)
+ 
+     if checkpoints and "optimizer" in checkpoints:
+@@ -1620,13 +1760,16 @@
+         mix = _json.load(open(params.v5_mix))
+         # mux over endlessly repeated sources keeps the weights exactly; infinite_mux drifts toward the largest
+         # sources once small ones are exhausted (v5: Ukrainian fell to ~0% of batches around step 22k)
+-        if params.v9_rank_shard and world_size > 1:  # v9: each rank reads its own 1/world_size of every source
++        if os.getenv("TINYASR_PASS_SECONDS"):
++            args.drop_last = False
++            srcs = [_CS.from_jsonl_lazy(f) for f in mix]
++        elif params.v9_rank_shard and world_size > 1:  # v9: each rank reads its own 1/world_size of every source
+             from v9_data import RankShardManifest
+             srcs = [_CS(RankShardManifest(f, rank, world_size)).repeat() for f in mix]
+             args.v9_local_sampler = True  # the sampler of each rank then runs as a single-process sampler
+         else:
+             srcs = [_CS.from_jsonl_lazy(f).repeat() for f in mix]
+-        train_cuts = _CS.mux(*srcs, weights=list(mix.values()), seed=params.seed)
++        train_cuts = srcs[0] if len(srcs) == 1 else _CS.mux(*srcs, weights=list(mix.values()), seed=params.seed)
+         # v5.7 end padding happens on the features (compute_loss), see _v5_pad_feats
+     elif params.full_libri:
+         train_cuts = librispeech.train_all_shuf_cuts()
+@@ -1683,7 +1826,8 @@
+ 
+         return True
+ 
+-    train_cuts = train_cuts.filter(remove_short_and_long_utt)
++    if not os.getenv("TINYASR_PASS_SECONDS"):
++        train_cuts = train_cuts.filter(remove_short_and_long_utt)
+ 
+     if params.start_batch > 0 and checkpoints and "sampler" in checkpoints and not params.v5_mix:  # v5: mix may change
+         # We only load the sampler's state dict when it loads a checkpoint
+@@ -1695,6 +1839,11 @@
+     train_dl = librispeech.train_dataloaders(
+         train_cuts, sampler_state_dict=sampler_state_dict
+     )
++
++    # Old launch files have no explicit sampler seed and use Lhotse's default.
++    if "V5_SAMPLER_SEED" in os.environ and sampler_state_dict is None:
++        train_dl.sampler.seed = int(os.environ["V5_SAMPLER_SEED"])
++    logging.info(f"Trainer seed {params.seed}, sampler seed {train_dl.sampler.seed}")
+ 
+     if params.v5_valid:
+         from lhotse import CutSet as _CS
+@@ -1719,7 +1868,12 @@
+         logging.info("Loading grad scaler state dict")
+         scaler.load_state_dict(checkpoints["grad_scaler"])
+ 
+-    for epoch in range(params.start_epoch, params.num_epochs + 1):
++    if status and world_size > 1:
++        from datetime import timedelta
++        report_group = torch.distributed.new_group(backend="gloo", timeout=timedelta(hours=24))
++    early_stop = os.getenv("TINYASR_EARLY_STOP")
++    epochs = count(params.start_epoch) if early_stop else range(params.start_epoch, params.num_epochs + 1)
++    for epoch in epochs:
+         scheduler.step_epoch(epoch - 1)
+         fix_random_seed(params.seed + epoch - 1)
+         train_dl.sampler.set_epoch(epoch - 1)
+@@ -1729,7 +1883,8 @@
+ 
+         params.cur_epoch = epoch
+ 
+-        train_one_epoch(
++        metrics = train_one_epoch(
++            report_group=report_group if status and world_size > 1 else None,
+             params=params,
+             model=model,
+             model_avg=model_avg,
+@@ -1759,6 +1914,17 @@
+             scaler=scaler,
+             rank=rank,
+         )
++
++        if status and rank == 0:
++            subprocess.run([sys.executable, status, str(params.exp_dir.parent),
++                            _json.dumps(metrics)], check=True)
++        if status and world_size > 1:
++            torch.distributed.barrier(group=report_group)
++        if early_stop:
++            report = _json.loads((params.exp_dir.parent / "training_status.json").read_text())
++            if report.get("stop"):
++                logging.info(f"Stopping after epoch {epoch}, best epoch: {report.get('best_epoch')}")
++                break
+ 
+     logging.info("Done!")
+ 
+--- a/train/train_tokenizer.py
++++ b/train/train_tokenizer.py
+@@ -14,8 +14,15 @@
+     if (a.output_dir/'tokenizer.model').exists():
+         p.error('Tokenizer already exists; replacing it would change token IDs')
+     a.output_dir.mkdir(parents=True, exist_ok=True)
++    # At corpus scale, character_coverage alone can drop singletons.
++    alphabet = set()
++    with a.text.open(encoding="utf-8") as lines:
++        for line in lines:
++            alphabet.update(line)
++    alphabet.difference_update(' \n,.?!:…—-"')
+     spm.SentencePieceTrainer.train(input=str(a.text), model_prefix=str(a.output_dir/'tokenizer'),
+         vocab_size=a.size, model_type='bpe', character_coverage=1.0,
++        required_chars="".join(sorted(alphabet)),
+         user_defined_symbols=[',', '.', '?', '!', ':', '…', '—', '-', '"'],
+         normalization_rule_name='identity', byte_fallback=False, split_digits=True,
+         unk_id=0, bos_id=-1, eos_id=-1, pad_id=-1, max_sentence_length=4096)
