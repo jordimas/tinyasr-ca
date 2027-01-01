@@ -15,6 +15,7 @@ class Release(unittest.TestCase):
         state = dict(timed=[row(20, .2), row(40, .01, 12), dict(evaluation="Queued")],
                      midpoints=[row(15, .12)], history=[row(30, .15)])
         self.assertEqual(select(state)["step"], 15)
+        self.assertEqual(select(dict(state, fleurs_pending=[15]))["step"], 30)
         self.assertEqual(select(state, 30)["step"], 30)
         with self.assertRaises(ValueError):
             select(state, 40)

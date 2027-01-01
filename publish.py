@@ -12,6 +12,7 @@ import tempfile
 from statistics import mean
 
 from adapt import REVISION
+from eval.evaluate import FLEURS_REVISION
 
 BASE = "TelegramMessenger/TinyASR"
 REPO = "softcatala/tinyasr-ca"
@@ -23,6 +24,8 @@ def select(state, step=None):
     candidates = []
     for row in state.get("timed", []) + state.get("midpoints", []) + state["history"]:
         if row.get("evaluation") != "Complete" or not row.get("pack"):
+            continue
+        if row["step"] in state.get("fleurs_pending", []):
             continue
         if step is not None and row["step"] != step:
             continue
@@ -59,6 +62,8 @@ def build(run, out, step):
     from safetensors.torch import save_file, load_file
 
     state = json.loads((run / "training_status.json").read_text())
+    if state.get("fleurs_revision") != FLEURS_REVISION:
+        raise ValueError("Re-evaluate FLEURS with recording-specific audio paths first")
     row = select(state, step)
     step = row["step"]
     print(f"Selected step {step:,} · mean WER {row['mean_wer']:.4%}", flush=True)
@@ -100,7 +105,7 @@ def build(run, out, step):
         license_file = Path(hf_hub_download(BASE, "LICENSE", revision=REVISION))
     shutil.copyfile(license_file, out / "LICENSE")
     metrics = dict(step=step, mean_wer=row["mean_wer"], scores=row["scores"],
-                   base_model=BASE, revision=REVISION, beam=4, training=state["datasets"])
+                   base_model=BASE, revision=REVISION, fleurs_revision=FLEURS_REVISION, beam=4, training=state["datasets"])
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n")
     (out / "README.md").write_text(model_card(metrics))
     files = sorted(f for f in out.rglob("*") if f.is_file())
@@ -148,7 +153,7 @@ Step **{step:,}** · **{row['mean_wer']:.2%} mean WER** across four equally weig
 |---|---:|---:|---:|---:|
 {chr(10).join(rows)}
 
-[Softcatalà evaluation](https://github.com/Softcatala/ai-eval-catalan/tree/8d64c47e4398ad9db6a6fcbc4b9cf3afbb5e875c/asr) used 400 clips per dataset, mono 16 kHz audio, INT4 and beam width 4. Both sets informed checkpoint selection and were excluded from training. [Raw scores](metrics.json).
+[Softcatalà evaluation](https://github.com/Softcatala/ai-eval-catalan/tree/{row['fleurs_revision']}/asr) used 400 clips per dataset, mono 16 kHz audio, INT4 and beam width 4. Both sets informed checkpoint selection and were excluded from training. [Raw scores](metrics.json).
 
 ## Training
 

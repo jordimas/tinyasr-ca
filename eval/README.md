@@ -47,3 +47,22 @@ python /src/eval/dev_errors.py ca-v2/analysis/dev-12500-25500.jsonl >ca-v2/analy
 ```
 
 To inspect the end of epoch 1, use `python /src/eval/sampler_mix.py ca-v2 1 >ca-v2/analysis/sampler-1.jsonl`. This replays the single-GPU sampler and verifies clip totals. To compare a timed step against a completed epoch, run `python /src/eval/dev_decode.py ca-v2 99000 112421 --final-epoch 1` and use the matching filename with `dev_errors.py`.
+
+## Correct older FLEURS evaluations
+
+[Softcatalà #65](https://github.com/Softcatala/ai-eval-catalan/pull/65) gives each recording its own file. The legacy cache reused filenames across speakers reading the same sentence. Fresh runs use the fix automatically.
+
+For an existing run, set `PILOT_WORK` to its original data directory. Run these commands from the checkout during training, between quick checks and away from an epoch boundary. Omit `--pilot pilot-v2` if you have no pilot. Only FLEURS is downloaded again.
+
+```bash
+docker build -t tinyasr-ca:pilot .
+bash pilot.sh prepare-fleurs
+bash pilot.sh apply_fleurs ca-v2 --activate --pilot pilot-v2
+bash pilot.sh rescore_fleurs ca-v2 --group small --workers 1 --pilot pilot-v2
+bash pilot.sh rescore_fleurs ca-v2 --group full --workers 3 --pilot pilot-v2
+bash pilot.sh apply_fleurs ca-v2 --pilot pilot-v2
+```
+
+Activation verifies all 400 waveforms and redirects future evaluations. CPU rescoring reuses saved packs. Rerun an interrupted group to finish it. Run the last command with `--watch` in another terminal to merge results as they arrive. It preserves OpenSLR scores, updates the full-epoch stopping reference and excludes pending results from release selection. Original reports and JSON scores remain in `before-fleurs-42d0c54` and `rescore-42d0c54/previous` under the run directory. For subsequent full baselines set `EVAL_DATASETS=/job/benchmarks-42d0c54` inside the container.
+
+For a cache prepared before the fix with no active run, move the old `fleurs_ca_test_400` directory outside `benchmarks` and rebuild the image. Run `bash pilot.sh prepare-eval` to regenerate missing evaluation files.

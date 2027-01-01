@@ -12,6 +12,7 @@ import time
 import unicodedata
 
 import training_status as status
+from eval.evaluate import check_fleurs, FLEURS_REVISION
 from train import configure_recipe, run
 
 UPSTREAM = Path("/opt/upstream")
@@ -91,6 +92,8 @@ def sample_manifest(original):
     expected = manifest.pop("sha256")
     if digest(manifest) != expected or len(manifest["records"]) != 400:
         raise ValueError(f"Invalid source evaluation manifest: {original}")
+    if original.parent.name == "fleurs_ca_test_400":
+        check_fleurs(manifest)
     manifest["records"] = manifest["records"][:12]
     manifest["sha256"] = digest(manifest)
     return manifest
@@ -148,6 +151,7 @@ def main():
     state = {k: old[k] for k in ("corpus", "datasets", "dev", "eval", "upstream", "chunk")}
     state.update(
         history=[],
+        fleurs_revision=FLEURS_REVISION,
         epochs=1 if args.pilot else None,
         steps=None,
         precision="fp32",

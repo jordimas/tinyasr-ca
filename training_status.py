@@ -164,6 +164,8 @@ def render(state):
     for row in sorted(history + state.get("midpoints", []), key=lambda r: r["epoch"], reverse=True):
         epoch = row["epoch"]
         wer = f"{row['mean_wer']:.3%}" if "mean_wer" in row else "—"
+        if row["step"] in state.get("fleurs_pending", []):
+            wer += " (legacy FLEURS)"
         pack = f'<a href="{escape(row["pack"])}">INT4</a>' if row.get("pack") else "—"
         training.append(f"""<tr><th>{epoch}</th>
 <td><a href="experiment/epoch-{epoch}.pt">PT</a> · {pack}</td>
@@ -204,6 +206,9 @@ def render(state):
     else:
         progress = f"{completed} / {state['epochs']} epochs"
         detail = f'<progress value="{completed}" max="{state["epochs"]}"></progress>'
+    if state.get("fleurs_pending"):
+        detail += (f' <strong>FLEURS correction in progress. {len(state["fleurs_pending"])} '
+                   'checkpoints pending. Exclude legacy scores from comparisons.</strong>')
     if state.get("legacy_lr_log"):
         detail += (' Original batch logs show the unscaled schedule. '
                    '<a href="optimizer_lr.csv">Recorded optimizer rates</a> include the multiplier.')
@@ -325,6 +330,8 @@ def timed_table(state):
         step = job["step"]
         path = f"timed/experiment/epoch-{step}"
         pack = f' · <a href="{path}.tzf.gz">INT4</a>' if job.get("pack") else ""
+        if step in state.get("fleurs_pending", []):
+            pack += " · legacy FLEURS"
         cells = []
         for mode, scores in job.get("scores", {}).items():
             href = f"timed/eval/epoch-{step}/tinyasr-ca-{mode}.json"

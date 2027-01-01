@@ -21,7 +21,7 @@ RUN hf download TelegramMessenger/TinyASR --revision 0b8ad96c026b90e3d47e20fa2b3
     --include 'checkpoints/float32/en-es-it-pt/model.safetensors' --include 'models/silero_vad.onnx.gz' \
     --local-dir /opt/upstream
 RUN git init /opt/softcatala && \
-    git -C /opt/softcatala fetch --depth 1 https://github.com/Softcatala/ai-eval-catalan.git 8d64c47e4398ad9db6a6fcbc4b9cf3afbb5e875c && \
+    git -C /opt/softcatala fetch --depth 1 https://github.com/Softcatala/ai-eval-catalan.git 42d0c5401594b12f68adff3b2bcf5550413975a5 && \
     git -C /opt/softcatala checkout FETCH_HEAD -- asr && \
     uv pip install --system --no-cache jiwer==4.0.0 && \
     uv pip install --target /opt/prepare --no-cache datasets==2.21.0 'huggingface-hub<1' pyarrow==19.0.1 pandas==2.3.3 'numpy<2' librosa==0.11.0

@@ -20,6 +20,19 @@ BENCHMARKS = {
 }
 
 
+FLEURS_REVISION = "42d0c5401594b12f68adff3b2bcf5550413975a5"
+
+
+def check_fleurs(manifest):
+    """Reject legacy sentence-based WAV names, including shortened manifests."""
+    records = manifest["records"]
+    paths = {r["audio"] for r in records}
+    if (len(paths) != len(records) or
+            any(Path(r["audio"]).stem == str(r["id"]) for r in records)):
+        raise ValueError("Legacy FLEURS cache. Preserve it for historical scores, then "
+                         "prepare a separate dataset with Softcatalà fix #65.")
+
+
 class TinyASR:
     def __init__(self, library, pack, vad, threads, beam, language="ca"):
         self.lib = C.CDLL(str(library))
@@ -178,7 +191,9 @@ def main():
                            cwd=asr, check=True)
         if not manifest.is_file():
             parser.error(f"Missing {manifest}. Rerun with --prepare.")
-        harness.load_manifest(manifest)
+        data = harness.load_manifest(manifest)
+        if benchmark == "fleurs_ca":
+            check_fleurs(data)
         manifests[key] = (benchmark, manifest)
     harness.BENCHMARKS = manifests
 

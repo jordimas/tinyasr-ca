@@ -25,6 +25,15 @@ case "${1:-}" in
         bash pilot.sh train --index-only --output full
         exec bash pilot.sh adapt --output ca-v2
         ;;
+    prepare-fleurs)
+        exec docker run "${options[@]}" -e PYTHONPATH=/opt/prepare tinyasr-ca:pilot \
+            python /opt/softcatala/asr/dataset_preparation.py --output-dir benchmarks-42d0c54/fleurs_ca_test_400
+        ;;
+    apply_fleurs|rescore_fleurs)
+        script=$1
+        shift
+        exec docker run "${options[@]}" --network none tinyasr-ca:pilot python -u "/src/eval/$script.py" "$@"
+        ;;
     publish)
         shift
         mkdir -p public
@@ -43,6 +52,7 @@ case "${1:-}" in
         exec docker run "${options[@]}" --gpus device=0 --network none \
             -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True tinyasr-ca:pilot python /src/resume.py "$@"
         ;;
+    prepare-eval) ;;
     prepare|prepare-check)
         options+=(-e MDC_API_KEY)
         ;;
@@ -68,7 +78,7 @@ case "${1:-}" in
         fi
         ;;
     *)
-        echo "Usage: bash pilot.sh {fresh|prepare|prepare-check|verify|check|train|publish|adapt|resume|benchmark} [options]" >&2
+        echo "Usage: bash pilot.sh {fresh|prepare-fleurs|apply_fleurs|rescore_fleurs|prepare|prepare-check|verify|check|train|publish|adapt|resume|benchmark} [options]" >&2
         exit 2
         ;;
 esac

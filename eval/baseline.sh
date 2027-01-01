@@ -5,7 +5,7 @@ run=${1:-pilot-v2}
 datasets="$run/benchmarks"
 suffix=""
 if [[ ${2:-} == --full ]]; then
-    datasets=benchmarks
+    datasets=${EVAL_DATASETS:-benchmarks}
     suffix=-400
 fi
 python /src/eval/export_initial.py "$run"

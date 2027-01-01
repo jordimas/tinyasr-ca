@@ -15,7 +15,7 @@ import time
 
 from train import select_rows
 from parlament import prepare_parlament
-from eval.evaluate import BENCHMARKS
+from eval.evaluate import BENCHMARKS, check_fleurs
 
 CORPUS = Path("ca")
 TRAIN_CLIPS = 10000
@@ -86,6 +86,8 @@ def prepare_eval(check):
     for _, directory, script in BENCHMARKS.values():
         destination = root / directory
         if (destination / "manifest.json").is_file():
+            if directory == "fleurs_ca_test_400":
+                check_fleurs(json.loads((destination / "manifest.json").read_text()))
             continue
         with tempfile.TemporaryDirectory(dir=root) as temp:
             # OpenSLR can resume its partial manifest. FLEURS needs a fresh directory.
@@ -97,6 +99,8 @@ def prepare_eval(check):
                  "--num-samples", "2" if check else "400"],
                 env=os.environ | {"PYTHONPATH": "/opt/prepare"}, check=True,
             )
+            if directory == "fleurs_ca_test_400":
+                check_fleurs(json.loads((staged / "manifest.json").read_text()))
             if staged != destination:
                 staged.rename(destination)
 
